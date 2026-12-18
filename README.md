@@ -54,6 +54,7 @@ A page can also be added by hand: drop a folder with an `index.html` into `data/
 | `PAGEDROP_COOKIE_SECURE`   | `auto`   | `auto`: Secure cookie over https; `true` or `false` to force it       |
 | `PAGEDROP_SESSION_DAYS`    | `30`     | Session lifetime from the login, never extended                        |
 | `PAGEDROP_MAX_UPLOAD_MB`   | `200`    | Largest upload (a zip may unpack to 4 times this)                     |
+| `PAGEDROP_SANDBOX_PUBLIC`  | `false`  | Serve public pages in a CSP sandbox (see Security notes)              |
 | `PAGEDROP_TITLE`           | PageDrop | Name shown in the admin page                                          |
 | `PAGEDROP_SESSION_SECRET`  | (file)   | Signs sessions and CSRF tokens; generated into `/data/state/secret`   |
 
@@ -71,10 +72,19 @@ A page can also be added by hand: drop a folder with an `index.html` into `data/
 
 ## Security notes
 
+- Only `/public/...` is reachable without Access. Those routes only read files under `data/sites/public/<name>/`:
+  names are checked, `..`, encoded separators, dotfiles and symlinks out of the folder answer 404. A private page
+  never answers on a public URL, and a missing private page asks for the login like an existing one.
+- Zip uploads refuse absolute paths, `..`, and symlinks; the unpacked size and the file count are capped.
+- The session cookie is HttpOnly, SameSite=Lax and, over https, `__Host-` prefixed (a sibling subdomain cannot plant
+  it). Admin calls need a CSRF token and a same-origin request. The login is throttled and compared in constant time.
 - Uploaded pages are served from the same origin as the admin page, so their JavaScript runs with the logged-in
-  user's rights. Only upload pages you trust (yours). Admin calls need a CSRF token and a same-origin request.
-- The admin page sends a strict Content-Security-Policy; hosted pages get none, so they work as they are.
-- `robots.txt` asks search engines to index nothing.
+  user's rights. Only upload pages you trust (yours). `PAGEDROP_SANDBOX_PUBLIC=true` serves public pages in a CSP
+  sandbox (their scripts run, but cannot reach the admin); pages that use `localStorage` or cookies then break.
+- The admin page sends a strict Content-Security-Policy and cannot be framed. `robots.txt` asks search engines to
+  index nothing.
+- On the LAN the published port skips Cloudflare Access (the app's login still applies): remove `ports:` from the
+  compose file if the tunnel is the only way in you need.
 
 ## Development
 

@@ -190,6 +190,17 @@ function handle(status, text) {
   return data;
 }
 
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    // no Clipboard API over plain http (LAN): the old way
+    const t = el("textarea", {style: "position:fixed;opacity:0"}); t.value = text;
+    document.body.append(t); t.select(); document.execCommand("copy"); t.remove();
+  }
+  toast("Lien copié");
+}
+
 async function load() {
   try { sites = (await api("GET", "/api/sites")).sites; render(); }
   catch (e) { toast(e.message, true); }
@@ -229,6 +240,7 @@ function item(s) {
       el("div", {class: "name"}, el("a", {href: s.url, target: "_blank", rel: "noopener"}, s.name),
         el("div", {class: "muted small"}, `${s.url} · ${size(s.size)} · ${when(s.updated)}`)),
       el("span", {class: "badge " + s.visibility}, s.visibility === "public" ? "Public" : "Privé"),
+      el("button", {class: "btn sm", type: "button", onclick: () => copy(location.origin + s.url)}, "Copier le lien"),
       el("button", {class: "btn sm", type: "button", onclick: () => {
         openName = openName === s.name ? null : s.name;
         document.querySelectorAll(".item.open").forEach(n => n !== node && n.classList.remove("open"));

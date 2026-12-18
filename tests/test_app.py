@@ -200,3 +200,51 @@ def test_safe_next(client):
     r = client.post("/login", data={"user": "admin", "password": PASSWORD, "next": "//evil.example"},
                     follow_redirects=False)
     assert r.headers["location"] == "/"
+
+
+def test_public_routes_never_reach_the_api_or_private_pages(client):
+    csrf = login(client)
+    upload(client, csrf, "a", "public", "a.html", b"a")
+    upload(client, csrf, "p", "private", "p.html", b"secret")
+    anonymous = TestClient(client.app, base_url="http://hosting.test")
+    for path in ("/public/..%2fapi/sites", "/public/a/..%2f..%2fapi%2fsites", "/public/a/..%2f..%2fprivate/p/",
+                 "/public/a/%2e%2e/%2e%2e/private/p/index.html", "/public/p/",
+                 "/public/a/..%5c..%5cprivate%5cp%5cindex.html", "/public/a/%00"):
+        r = anonymous.get(path, follow_redirects=False)
+        assert r.status_code == 404, path
+        assert "secret" not in r.text
+
+
+def test_host_prefixed_cookie_over_https(client):
+    https = {"X-Forwarded-Proto": "https"}
+    r = client.post("/login", data={"user": "admin", "password": PASSWORD, "next": "/"}, headers=https,
+                    follow_redirects=False)
+    assert r.headers["set-cookie"].startswith("__Host-pagedrop_session=")
+    # the plain name is ignored over https, so a cookie planted by a sibling subdomain does not count
+    client.cookies.clear()
+    client.cookies.set("pagedrop_session", "planted")
+    assert client.get("/api/sites", headers=https).status_code == 401
+
+
+def test_next_with_control_characters_is_refused(client):
+    r = client.post("/login", data={"user": "admin", "password": PASSWORD, "next": "/\t/evil.example"},
+                    follow_redirects=False)
+    assert r.headers["location"] == "/"
+
+
+def test_public_sandbox_is_optional(env, client):
+    csrf = login(client)
+    upload(client, csrf, "a", "public", "a.html", b"a")
+    upload(client, csrf, "p", "private", "p.html", b"p")
+    assert "content-security-policy" not in client.get("/public/a/").headers
+    config = from_env({**env, "PAGEDROP_SANDBOX_PUBLIC": "true"})
+    sandboxed = TestClient(create_app(config), base_url="http://hosting.test")
+    assert sandboxed.get("/public/a/").headers["content-security-policy"].startswith("sandbox allow-scripts")
+    csrf = login(sandboxed)
+    assert "content-security-policy" not in sandboxed.get("/private/p/").headers
+
+
+def test_default_visibility_is_private(client):
+    csrf = login(client)
+    r = client.post("/api/sites", data={"name": "x"}, files={"file": ("x.html", b"x")}, headers={"X-CSRF": csrf})
+    assert r.json()["site"]["visibility"] == "private"

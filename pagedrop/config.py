@@ -35,6 +35,7 @@ class Config:
     max_upload_mb: int = 200
     cookie_secure: str = "auto"  # auto: Secure when the request came over https (the tunnel says so)
     trust_proxy: bool = True
+    sandbox_public: bool = False
     trusted_proxies: tuple = field(default_factory=tuple)
     title: str = "PageDrop"
 
@@ -144,6 +145,7 @@ def from_env(env: dict | None = None) -> Config:
         max_upload_mb=_int(env, "PAGEDROP_MAX_UPLOAD_MB", 200, 1, 4096),
         cookie_secure=secure,
         trust_proxy=_bool(env, "PAGEDROP_TRUST_PROXY", True),
+        sandbox_public=_bool(env, "PAGEDROP_SANDBOX_PUBLIC", False),
         trusted_proxies=_networks(env),
         title=env.get("PAGEDROP_TITLE", "").strip() or "PageDrop",
     )

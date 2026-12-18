@@ -20,6 +20,9 @@ from . import htpasswd
 from .config import Config, write_private
 
 COOKIE = "pagedrop_session"
+# Over https the cookie carries the __Host- prefix: the browser then only accepts it Secure, for this exact host and
+# path /, so a sibling subdomain (another app on the same domain) cannot plant or overwrite it.
+SECURE_COOKIE = "__Host-" + COOKIE
 MAX_SESSIONS = 50
 # a valid bcrypt hash, checked against when the user does not exist, so the answer takes as long either way
 _DUMMY = "$2b$10$nbqYcw6mgb8UNMx6.E43pu8TT1Ap.D5/R7MQ20Mor6MQ4Wpc7MgFy"

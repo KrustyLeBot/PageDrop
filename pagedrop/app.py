@@ -24,7 +24,7 @@ from starlette.responses import (FileResponse, HTMLResponse, JSONResponse, Plain
 from starlette.routing import Route
 
 from . import pages
-from .auth import COOKIE, Sessions, Throttle, Users, check_csrf, csrf_token
+from .auth import COOKIE, SECURE_COOKIE, Sessions, Throttle, Users, check_csrf, csrf_token
 from .config import Config
 from .sites import SiteError, Sites, check_name
 
@@ -32,6 +32,8 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
 }
+PUBLIC_SANDBOX = ("sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals "
+                  "allow-downloads")
 ADMIN_HEADERS = {
     **SECURITY_HEADERS,
     "Cache-Control": "no-store",
@@ -78,8 +80,11 @@ def create_app(config: Config) -> Starlette:
     def secure_cookie(request: Request) -> bool:
         return config.cookie_secure == "true" or (config.cookie_secure == "auto" and is_https(request))
 
+    def cookie_name(request: Request) -> str:
+        return SECURE_COOKIE if secure_cookie(request) else COOKIE
+
     def token(request: Request) -> str | None:
-        return request.cookies.get(COOKIE)
+        return request.cookies.get(cookie_name(request))
 
     def session(request: Request):
         return sessions.get(token(request))
@@ -102,7 +107,9 @@ def create_app(config: Config) -> Starlette:
         return current, None
 
     def safe_next(value: str) -> str:
-        return value if value.startswith("/") and not value.startswith("//") and "\\" not in value else "/"
+        ok = (value.startswith("/") and not value.startswith("//") and "\\" not in value
+              and not any(ord(c) < 32 or ord(c) == 127 for c in value))
+        return value if ok else "/"
 
     def site_json(site) -> dict:
         return {"name": site.name, "visibility": site.visibility, "url": site.url, "files": site.files,
@@ -165,7 +172,7 @@ def create_app(config: Config) -> Starlette:
                                 headers=ADMIN_HEADERS)
         throttle.succeeded(client)
         response = RedirectResponse(next_url, 303)
-        response.set_cookie(COOKIE, sessions.create(user), max_age=config.session_days * 86400, path="/",
+        response.set_cookie(cookie_name(request), sessions.create(user), max_age=config.session_days * 86400, path="/",
                             httponly=True, samesite="lax", secure=secure_cookie(request))
         return response
 
@@ -174,7 +181,7 @@ def create_app(config: Config) -> Starlette:
         if same_origin(request) and token(request) and check_csrf(config, token(request), str(form.get("csrf", ""))):
             sessions.revoke(token(request))
         response = RedirectResponse("/", 303)
-        response.delete_cookie(COOKIE, path="/", httponly=True, samesite="lax", secure=secure_cookie(request))
+        response.delete_cookie(cookie_name(request), path="/", httponly=True, samesite="lax", secure=secure_cookie(request))
         return response
 
     # ---- API ----
@@ -272,6 +279,10 @@ def create_app(config: Config) -> Starlette:
         if file is None:
             return not_found()
         headers = {**SECURITY_HEADERS, "Cache-Control": "private, no-cache" if private else "no-cache"}
+        if config.sandbox_public and not private:
+            # an opaque origin: the page's scripts run, but cannot read the admin page or act as the logged-in user
+            headers["Content-Security-Policy"] = PUBLIC_SANDBOX
+            headers["Access-Control-Allow-Origin"] = "*"  # so its fetch() of its own files still works
         response = FileResponse(file, headers=headers)
         if response.media_type and response.media_type.startswith("text/") and "charset" not in response.media_type:
             response.headers["content-type"] = f"{response.media_type}; charset=utf-8"
