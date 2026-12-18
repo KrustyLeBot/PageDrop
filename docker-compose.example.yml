@@ -1,0 +1,37 @@
+# PageDrop (docker-compose v1 compatible). Copy to <folder>/docker-compose.yml, next to a `.env` made from
+# .env.example, create the folders by hand:
+#     mkdir -p data auth
+# make auth/htpasswd (see .env.example), then: docker-compose up -d
+# The Cloudflare tunnel route goes to http://pagedrop:8080 (both containers on the external "tunnel" network;
+# rename it to your cloudflared container's network, or drop it and use the port).
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  pagedrop:
+    image: ghcr.io/krustylebot/pagedrop:latest
+    container_name: pagedrop
+    restart: unless-stopped
+    logging: *logging
+    security_opt: [ "no-new-privileges:true" ]
+    cap_drop: [ ALL ]
+    read_only: true
+    tmpfs: [ "/tmp:rw,noexec,nosuid,nodev,size=64m" ]
+    pids_limit: 128
+    # the owner of the data folder (ls -ln)
+    user: "${PUID}:${PGID}"
+    env_file: .env
+    environment:
+      TZ: Europe/Paris
+    volumes:
+      - ./data:/data
+      - ./auth:/auth:ro
+    ports:
+      - "${WEB_PORT}:8080"
+    mem_limit: 256m
+    networks: [ tunnel ]
+
+networks:
+  tunnel:
+    external: true

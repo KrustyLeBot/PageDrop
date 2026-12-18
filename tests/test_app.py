@@ -1,0 +1,202 @@
+import io
+import re
+import zipfile
+
+import bcrypt
+import pytest
+from starlette.testclient import TestClient
+
+from pagedrop.app import create_app
+from pagedrop.config import ConfigError, from_env
+
+PASSWORD = "correct horse battery"
+
+
+@pytest.fixture
+def env(tmp_path):
+    auth = tmp_path / "auth"
+    auth.mkdir()
+    hashed = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt(4)).decode().replace("$2b$", "$2y$")
+    (auth / "htpasswd").write_text(f"admin:{hashed}\n")
+    return {"PAGEDROP_DATA": str(tmp_path / "data"), "PAGEDROP_HTPASSWD": str(auth / "htpasswd")}
+
+
+@pytest.fixture
+def config(env):
+    return from_env(env)
+
+
+@pytest.fixture
+def client(config):
+    return TestClient(create_app(config), base_url="http://hosting.test")
+
+
+def login(client) -> str:
+    r = client.post("/login", data={"user": "admin", "password": PASSWORD, "next": "/"}, follow_redirects=False)
+    assert r.status_code == 303
+    page = client.get("/").text
+    return re.search(r'name="csrf" value="([0-9a-f]+)"', page).group(1)
+
+
+def zip_bytes(files: dict) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def upload(client, csrf, name, visibility, filename, content, replace=False):
+    data = {"name": name, "visibility": visibility}
+    if replace:
+        data["replace"] = "1"
+    return client.post("/api/sites", data=data, files={"file": (filename, content)}, headers={"X-CSRF": csrf})
+
+
+def test_missing_htpasswd_is_refused(tmp_path):
+    with pytest.raises(ConfigError):
+        from_env({"PAGEDROP_DATA": str(tmp_path), "PAGEDROP_HTPASSWD": str(tmp_path / "none")})
+
+
+def test_home_shows_login_then_admin(client):
+    assert 'action="/login"' in client.get("/").text
+    r = client.post("/login", data={"user": "admin", "password": "wrong password!", "next": "/"})
+    assert r.status_code == 401
+    login(client)
+    assert "Publier" in client.get("/").text
+
+
+def test_throttle_locks_after_five_failures(client):
+    for _ in range(5):
+        client.post("/login", data={"user": "admin", "password": "nope", "next": "/"})
+    r = client.post("/login", data={"user": "admin", "password": PASSWORD, "next": "/"})
+    assert r.status_code == 429
+
+
+def test_api_needs_login_and_csrf(client):
+    assert client.get("/api/sites").status_code == 401
+    login(client)
+    r = upload(client, "bad", "x", "public", "x.html", b"<h1>x</h1>")
+    assert r.status_code == 403
+
+
+def test_public_html_page(client):
+    csrf = login(client)
+    r = upload(client, csrf, "taiwan-voyage", "public", "Taiwan.html", "<h1>Taïwan</h1>".encode())
+    assert r.status_code == 201, r.text
+    assert r.json()["site"]["url"] == "/public/taiwan-voyage/"
+    anonymous = TestClient(client.app, base_url="http://hosting.test")
+    assert anonymous.get("/public/taiwan-voyage", follow_redirects=False).status_code == 308
+    page = anonymous.get("/public/taiwan-voyage/")
+    assert page.status_code == 200 and "Taïwan" in page.text
+    assert "charset=utf-8" in page.headers["content-type"]
+
+
+def test_private_page_needs_login(client):
+    csrf = login(client)
+    upload(client, csrf, "secret", "private", "s.html", b"<h1>secret</h1>")
+    anonymous = TestClient(client.app, base_url="http://hosting.test")
+    r = anonymous.get("/private/secret/", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login?next=/private/secret/"
+    assert "secret" in client.get("/private/secret/").text
+    assert anonymous.get("/public/secret/").status_code == 404
+
+
+def test_zip_site_with_one_top_folder(client):
+    csrf = login(client)
+    content = zip_bytes({"trip/index.html": "<link href=style.css>", "trip/style.css": "body{}",
+                         "trip/img/a.png": b"\x89PNG", "__MACOSX/._x": "junk"})
+    assert upload(client, csrf, "trip", "public", "trip.zip", content).status_code == 201
+    assert client.get("/public/trip/style.css").text == "body{}"
+    assert client.get("/public/trip/img/a.png").status_code == 200
+    assert client.get("/public/trip/__MACOSX/._x").status_code == 404
+
+
+def test_zip_without_index_is_refused(client):
+    csrf = login(client)
+    r = upload(client, csrf, "nope", "public", "n.zip", zip_bytes({"a.css": "x", "b.css": "y"}))
+    assert r.status_code == 400 and "index.html" in r.json()["error"]
+
+
+def test_zip_path_traversal_is_refused(client, config):
+    csrf = login(client)
+    r = upload(client, csrf, "evil", "public", "e.zip", zip_bytes({"../../evil.html": "x", "index.html": "x"}))
+    assert r.status_code == 400
+    assert not (config.data / "evil.html").exists()
+
+
+def test_serving_never_leaves_the_site(client, config):
+    csrf = login(client)
+    upload(client, csrf, "a", "public", "a.html", b"a")
+    for path in ("/public/a/../../state/secret", "/public/a/%2e%2e/%2e%2e/state/secret", "/public/a/.hidden"):
+        assert client.get(path).status_code == 404
+
+
+def test_existing_name_needs_replace(client):
+    csrf = login(client)
+    upload(client, csrf, "page", "public", "p.html", b"one")
+    assert upload(client, csrf, "page", "private", "p.html", b"two").status_code == 400
+    assert upload(client, csrf, "page", "private", "p.html", b"two", replace=True).status_code == 201
+    assert client.get("/private/page/").text == "two"
+    assert client.get("/public/page/").status_code == 404
+
+
+def test_edit_rename_move_replace_delete(client):
+    csrf = login(client)
+    upload(client, csrf, "draft", "private", "d.html", b"v1")
+    r = client.patch("/api/sites/draft", json={"name": "final", "visibility": "public"}, headers={"X-CSRF": csrf})
+    assert r.status_code == 200 and r.json()["site"]["url"] == "/public/final/"
+    assert client.get("/public/final/").text == "v1"
+    r = client.post("/api/sites/final/content", files={"file": ("v2.html", b"v2")}, headers={"X-CSRF": csrf})
+    assert r.status_code == 200
+    assert client.get("/public/final/").text == "v2"
+    assert [s["name"] for s in client.get("/api/sites").json()["sites"]] == ["final"]
+    assert client.delete("/api/sites/final", headers={"X-CSRF": csrf}).status_code == 200
+    assert client.get("/public/final/").status_code == 404
+
+
+def test_invalid_name_is_refused(client):
+    csrf = login(client)
+    for name in ("Bad Name", "../x", "-x", "x" * 65, ""):
+        assert upload(client, csrf, name, "public", "x.html", b"x").status_code == 400
+
+
+def test_upload_size_limit(env):
+    config = from_env({**env, "PAGEDROP_MAX_UPLOAD_MB": "1"})
+    client = TestClient(create_app(config), base_url="http://hosting.test")
+    csrf = login(client)
+    r = upload(client, csrf, "big", "public", "big.html", b"x" * (1024 * 1024 + 10))
+    assert r.status_code == 400
+
+
+def test_other_origin_is_refused(client):
+    csrf = login(client)
+    r = client.post("/api/sites", data={"name": "x", "visibility": "public"}, files={"file": ("x.html", b"x")},
+                    headers={"X-CSRF": csrf, "Origin": "https://evil.example"})
+    assert r.status_code == 403
+
+
+def test_logout_revokes_the_session(client):
+    csrf = login(client)
+    client.post("/logout", data={"csrf": csrf})
+    assert client.get("/api/sites").status_code == 401
+
+
+def test_password_change_closes_sessions(client, env):
+    login(client)
+    hashed = bcrypt.hashpw(b"another password", bcrypt.gensalt(4)).decode()
+    with open(env["PAGEDROP_HTPASSWD"], "w") as handle:
+        handle.write(f"admin:{hashed}\n")
+    assert client.get("/api/sites").status_code == 401
+
+
+def test_secure_cookie_behind_tunnel(client):
+    r = client.post("/login", data={"user": "admin", "password": PASSWORD, "next": "/"},
+                    headers={"X-Forwarded-Proto": "https"}, follow_redirects=False)
+    assert "secure" in r.headers["set-cookie"].lower()
+
+
+def test_safe_next(client):
+    r = client.post("/login", data={"user": "admin", "password": PASSWORD, "next": "//evil.example"},
+                    follow_redirects=False)
+    assert r.headers["location"] == "/"
