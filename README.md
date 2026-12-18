@@ -19,6 +19,11 @@ One screen, no build step, no database: the pages are plain folders in the `/dat
   unpacked (a single top folder is stripped, `__MACOSX` and `.DS_Store` are skipped, path traversal and symlinks are
   refused, the unpacked size is capped).
 - **Edit** a page in place: rename it, switch it between public and private, replace its content, or delete it.
+- **Optional password per page**: set it when publishing or in the edit panel (a *Générer* button makes a random one).
+  Visitors who are not logged in get a password form before any file of the page is served; pages without a
+  password stay open. Stored in `/data/state/passwords.json` (a 600 file, kept as typed so the admin page can show and
+  copy it), wrong guesses are throttled per address and page. Only meaningful for public pages: private ones already
+  need the login.
 - Uploads are unpacked aside and swapped in with one rename: visitors never see half a site.
 
 ## Run it

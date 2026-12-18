@@ -248,3 +248,62 @@ def test_default_visibility_is_private(client):
     csrf = login(client)
     r = client.post("/api/sites", data={"name": "x"}, files={"file": ("x.html", b"x")}, headers={"X-CSRF": csrf})
     assert r.json()["site"]["visibility"] == "private"
+
+
+def test_page_password(client, config):
+    csrf = login(client)
+    assert upload(client, csrf, "secret", "public", "s.html", b"<h1>treasure</h1>").json()["site"]["password"] == ""
+    r = client.patch("/api/sites/secret", json={"password": "  open sesame "}, headers={"X-CSRF": csrf})
+    assert r.json()["site"]["password"] == "open sesame"
+    assert "treasure" in client.get("/public/secret/").text  # the logged-in admin is never asked
+
+    visitor = TestClient(client.app, base_url="http://hosting.test")
+    r = visitor.get("/public/secret/")
+    assert r.status_code == 401 and "treasure" not in r.text and 'name="password"' in r.text
+    assert visitor.get("/public/secret/index.html").status_code == 401
+    assert visitor.post("/public/secret/", data={"password": "nope"}).status_code == 401
+    r = visitor.post("/public/secret/", data={"password": "open sesame"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/public/secret/"
+    r = visitor.get("/public/secret/")
+    assert "treasure" in r.text and "private" in r.headers["cache-control"]
+
+    # a new password locks the page again; renaming keeps it; removing it opens the page
+    client.patch("/api/sites/secret", json={"password": "other"}, headers={"X-CSRF": csrf})
+    assert visitor.get("/public/secret/").status_code == 401
+    client.patch("/api/sites/secret", json={"name": "renamed"}, headers={"X-CSRF": csrf})
+    assert visitor.get("/public/renamed/").status_code == 401
+    client.patch("/api/sites/renamed", json={"password": ""}, headers={"X-CSRF": csrf})
+    assert "treasure" in visitor.get("/public/renamed/").text
+    assert "renamed" not in (config.state / "passwords.json").read_text()
+
+
+def test_page_password_on_upload_and_replace(client):
+    csrf = login(client)
+    data = {"name": "pw", "visibility": "public", "password": "abc"}
+    client.post("/api/sites", data=data, files={"file": ("p.html", b"one")}, headers={"X-CSRF": csrf})
+    r = upload(client, csrf, "pw", "public", "p.html", b"two", replace=True)
+    assert r.json()["site"]["password"] == "abc"  # replacing the content keeps the password
+    visitor = TestClient(client.app, base_url="http://hosting.test")
+    assert visitor.get("/public/pw/").status_code == 401
+    client.delete("/api/sites/pw", headers={"X-CSRF": csrf})
+    assert upload(client, csrf, "pw", "public", "p.html", b"three").json()["site"]["password"] == ""
+    assert visitor.get("/public/pw/").text == "three"
+
+
+def test_page_password_hides_nothing_about_private_pages(client):
+    csrf = login(client)
+    upload(client, csrf, "hush", "private", "h.html", b"x")
+    client.patch("/api/sites/hush", json={"password": "abc"}, headers={"X-CSRF": csrf})
+    visitor = TestClient(client.app, base_url="http://hosting.test")
+    assert visitor.get("/public/hush/").status_code == 404
+    assert visitor.post("/public/hush/", data={"password": "abc"}).status_code == 404
+
+
+def test_page_password_throttle(client):
+    csrf = login(client)
+    data = {"name": "t", "visibility": "public", "password": "right"}
+    client.post("/api/sites", data=data, files={"file": ("p.html", b"x")}, headers={"X-CSRF": csrf})
+    visitor = TestClient(client.app, base_url="http://hosting.test")
+    for _ in range(5):
+        visitor.post("/public/t/", data={"password": "wrong"})
+    assert visitor.post("/public/t/", data={"password": "right"}).status_code == 429

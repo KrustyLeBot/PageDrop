@@ -5,6 +5,7 @@
     /api/sites...           JSON API used by the admin page
     /public/<name>/...      public pages, for anyone
     /private/<name>/...     private pages, for a logged-in user
+                            (a page with a password asks for it first, unless the admin is logged in)
     /healthz                for the Docker healthcheck
 """
 from __future__ import annotations
@@ -26,6 +27,8 @@ from starlette.routing import Route
 from . import pages
 from .auth import COOKIE, SECURE_COOKIE, Sessions, Throttle, Users, check_csrf, csrf_token
 from .config import Config
+from .passwords import PasswordError, Passwords, check_password
+from .passwords import cookie_name as page_cookie
 from .sites import SiteError, Sites, check_name
 
 SECURITY_HEADERS = {
@@ -49,6 +52,8 @@ def create_app(config: Config) -> Starlette:
     sessions = Sessions(config, users)
     throttle = Throttle()
     sites = Sites(config)
+    passwords = Passwords(config)
+    unlock_throttle = Throttle()
     sites.cleanup_tmp(older_than=0)
 
     # ---- helpers ----
@@ -113,7 +118,7 @@ def create_app(config: Config) -> Starlette:
 
     def site_json(site) -> dict:
         return {"name": site.name, "visibility": site.visibility, "url": site.url, "files": site.files,
-                "size": site.size, "updated": site.updated}
+                "size": site.size, "updated": site.updated, "password": passwords.get(site.name) or ""}
 
     def error(message: str, status: int = 400) -> JSONResponse:
         return JSONResponse({"error": message}, status, headers=ADMIN_HEADERS)
@@ -199,10 +204,14 @@ def create_app(config: Config) -> Starlette:
         try:
             form = await read_form(request)
             upload = form.get("file")
+            password = check_password(str(form.get("password", "")))
+            existed = sites.find(check_name(str(form.get("name", ""))))
             source = await save_upload(upload)
             site = sites.install(str(form.get("name", "")), str(form.get("visibility", "private")),
                                  upload.filename, source, replace=form.get("replace") == "1")
-        except SiteError as problem:
+            if password or not existed:  # replacing a page's content keeps its password unless a new one is given
+                passwords.set(site.name, password)
+        except (SiteError, PasswordError) as problem:
             return error(str(problem))
         finally:
             if source is not None:
@@ -242,12 +251,18 @@ def create_app(config: Config) -> Starlette:
         except ValueError:
             return error("Requête invalide.")
         try:
+            password = check_password(str(body["password"])) if "password" in body else None
             if "visibility" in body:
                 sites.move(name, str(body["visibility"]))
             if "name" in body:
                 sites.rename(name, str(body["name"]))
+                passwords.rename(check_name(name), check_name(str(body["name"])))
                 name = check_name(str(body["name"]))
-        except SiteError as problem:
+            if password is not None:
+                if not sites.find(check_name(name)):
+                    raise SiteError(f"« {name} » n'existe pas.")
+                passwords.set(name, password)
+        except (SiteError, PasswordError) as problem:
             return error(str(problem))
         site = next(s for s in sites.list() if s.name == name)
         return JSONResponse({"site": site_json(site)}, headers=ADMIN_HEADERS)
@@ -258,6 +273,7 @@ def create_app(config: Config) -> Starlette:
             return refused
         try:
             sites.delete(request.path_params["name"])
+            passwords.forget(check_name(request.path_params["name"]))
         except SiteError as problem:
             return error(str(problem))
         return JSONResponse({"ok": True}, headers=ADMIN_HEADERS)
@@ -268,17 +284,22 @@ def create_app(config: Config) -> Starlette:
         name = request.path_params["name"]
         path = request.path_params.get("path", "")
         private = visibility == "private"
-        if private and session(request) is None:
+        logged_in = session(request) is not None
+        if private and not logged_in:
             return RedirectResponse("/login?next=" + quote(request.url.path, safe="/"), 303)
         if "path" not in request.path_params:
             # /public/name -> /public/name/ so that the page's relative links (style.css, img/...) resolve
             if sites.resolve(visibility, name, "") is None:
                 return not_found()
             return RedirectResponse(f"/{visibility}/{name}/", 308)
+        cookie = request.cookies.get(page_cookie(name, secure_cookie(request)))
+        if not logged_in and sites.resolve(visibility, name, "") is not None and not passwords.unlocked(name, cookie):
+            return unlock_page(request, None, 401)
         file = sites.resolve(visibility, name, path)
         if file is None:
             return not_found()
-        headers = {**SECURITY_HEADERS, "Cache-Control": "private, no-cache" if private else "no-cache"}
+        locked = passwords.get(name) is not None
+        headers = {**SECURITY_HEADERS, "Cache-Control": "private, no-cache" if private or locked else "no-cache"}
         if config.sandbox_public and not private:
             # an opaque origin: the page's scripts run, but cannot read the admin page or act as the logged-in user
             headers["Content-Security-Policy"] = PUBLIC_SANDBOX
@@ -286,6 +307,34 @@ def create_app(config: Config) -> Starlette:
         response = FileResponse(file, headers=headers)
         if response.media_type and response.media_type.startswith("text/") and "charset" not in response.media_type:
             response.headers["content-type"] = f"{response.media_type}; charset=utf-8"
+        return response
+
+    def unlock_page(request: Request, message: str | None, status: int) -> Response:
+        return HTMLResponse(pages.unlock(config.title, request.path_params["name"], request.url.path, message),
+                            status, headers=ADMIN_HEADERS)
+
+    async def unlock(request: Request) -> Response:
+        """The password form of a page posts back to the page's own URL."""
+        visibility = request.url.path.split("/", 2)[1]
+        name = request.path_params["name"]
+        if sites.resolve(visibility, name, "") is None or passwords.get(name) is None:
+            return not_found()
+        form = await request.form(max_files=0, max_fields=5)
+        client = client_ip(request)
+        key = f"{client} {name}"
+        if not same_origin(request):
+            return unlock_page(request, "Requête refusée.", 403)
+        if unlock_throttle.blocked(key):
+            return unlock_page(request, "Trop d’essais, réessaie dans 15 minutes.", 429)
+        if not passwords.check(name, str(form.get("password", ""))[:1024]):
+            unlock_throttle.failed(key)
+            print(f"pagedrop: wrong password for page {name!r} from {client}", flush=True)
+            return unlock_page(request, "Mot de passe incorrect.", 401)
+        unlock_throttle.succeeded(key)
+        response = RedirectResponse(request.url.path, 303)
+        response.set_cookie(page_cookie(name, secure_cookie(request)), passwords.token(name),
+                            max_age=config.session_days * 86400, path="/", httponly=True, samesite="lax",
+                            secure=secure_cookie(request))
         return response
 
     def not_found() -> Response:
@@ -309,8 +358,10 @@ def create_app(config: Config) -> Starlette:
         Route("/api/sites/{name}/content", replace_content, methods=["POST"]),
         Route("/public/{name}", serve, methods=["GET", "HEAD"]),
         Route("/public/{name}/{path:path}", serve, methods=["GET", "HEAD"]),
+        Route("/public/{name}/{path:path}", unlock, methods=["POST"]),
         Route("/private/{name}", serve, methods=["GET", "HEAD"]),
         Route("/private/{name}/{path:path}", serve, methods=["GET", "HEAD"]),
+        Route("/private/{name}/{path:path}", unlock, methods=["POST"]),
         Route("/robots.txt", robots),
         Route("/healthz", healthz),
     ])

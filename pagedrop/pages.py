@@ -1,4 +1,4 @@
-"""The two HTML pages the app itself serves: the login and the admin page. The admin page is one screen; it talks
+"""The HTML pages the app itself serves: the login, the admin page and a protected page's password form. The admin page is one screen; it talks
 to the JSON API with fetch, so nothing reloads. No build step, no framework. The UI text is French."""
 from __future__ import annotations
 
@@ -68,6 +68,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute
 .badge{font-size:12px;font-weight:600;padding:2px 9px;border-radius:99px;white-space:nowrap}
 .badge.public{color:var(--pub);background:var(--pub-soft)}
 .badge.private{color:var(--priv);background:var(--priv-soft)}
+.badge.lock{color:var(--accent);background:var(--accent-soft)}
+.pw{flex:1;min-width:200px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .edit{display:grid;grid-template-rows:0fr;transition:grid-template-rows .2s ease}
 .edit>div{overflow:hidden}
 .item.open .edit{grid-template-rows:1fr}
@@ -105,6 +107,17 @@ autocomplete="current-password" required></div>
     return layout(title, body)
 
 
+def unlock(title: str, name: str, action: str, error: str | None) -> str:
+    message = f'<div class="error">{escape(error)}</div>' if error else ""
+    body = f"""<div class="login"><div class="brand" style="margin-bottom:18px"><span class="dot"></span>{escape(name)}</div>
+<form class="card" method="post" action="{escape(action)}">
+<div class="muted small">Cette page est protégée par un mot de passe.</div>
+<div><label for="p">Mot de passe</label><input class="input" id="p" type="password" name="password"
+autocomplete="current-password" required autofocus></div>
+{message}<button class="btn primary" type="submit" style="justify-content:center">Ouvrir</button></form></div>"""
+    return layout(name, body)
+
+
 def admin(title: str, user: str, csrf: str, max_mb: int) -> str:
     settings = escape(json.dumps({"csrf": csrf, "maxMb": max_mb}))
     body = f"""<div class="wrap" id="app" data-settings="{settings}">
@@ -122,6 +135,8 @@ def admin(title: str, user: str, csrf: str, max_mb: int) -> str:
 spellcheck="false" autocomplete="off"></div>
 <div class="seg" id="vis"><button type="button" data-v="private" class="on">Privé</button>
 <button type="button" data-v="public">Public</button></div></div>
+<div class="line"><input class="input pw" id="pw" placeholder="Mot de passe (optionnel)" spellcheck="false"
+autocomplete="off"><button class="btn sm" type="button" id="gen">Générer</button></div>
 <div class="bar" id="bar"><i></i></div>
 <div class="line" style="justify-content:flex-end"><button class="btn" type="button" id="cancel">Annuler</button>
 <button class="btn primary" type="button" id="publish">Publier</button></div>
@@ -157,6 +172,13 @@ function size(n) {
 function when(ts) {
   return new Date(ts * 1000).toLocaleString("fr-FR", {day: "2-digit", month: "short", year: "numeric",
     hour: "2-digit", minute: "2-digit"});
+}
+function generate() {
+  // no look-alike characters (0/O, 1/l/I), easy to read out or type
+  const abc = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789", out = [];
+  const bytes = crypto.getRandomValues(new Uint8Array(64));
+  for (const b of bytes) if (b < 216 && out.length < 16) out.push(abc[b % 54]);  // 216 = 4 * 54: no bias
+  return out.join("");
 }
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -198,7 +220,7 @@ async function copy(text) {
     const t = el("textarea", {style: "position:fixed;opacity:0"}); t.value = text;
     document.body.append(t); t.select(); document.execCommand("copy"); t.remove();
   }
-  toast("Lien copié");
+  toast(text.startsWith("http") ? "Lien copié" : "Mot de passe copié");
 }
 
 async function load() {
@@ -220,7 +242,7 @@ function item(s) {
   const seg = el("div", {class: "seg"});
   for (const [key, label] of [["private", "Privé"], ["public", "Public"]]) {
     seg.append(el("button", {type: "button", class: key === v ? "on" : "", onclick: e => {
-      v = key; prefix.textContent = `/${v}/`;
+      v = key; prefix.textContent = `/${v}/`; notePw();
       seg.querySelectorAll("button").forEach(b => b.classList.toggle("on", b === e.currentTarget));
     }}, label));
   }
@@ -231,6 +253,12 @@ function item(s) {
     fileLabel.textContent = replaceFile ? `Nouveau contenu : ${replaceFile.name} (${size(replaceFile.size)})`
       : "Contenu actuel conservé";
   });
+  const pwInput = el("input", {class: "input pw", value: s.password, placeholder: "Pas de mot de passe",
+    spellcheck: "false", autocomplete: "off"});
+  const pwNote = el("span", {class: "muted small"}, "");
+  const notePw = () => pwNote.textContent = v === "private" && pwInput.value.trim()
+    ? "Sans effet en privé : la connexion suffit." : "";
+  pwInput.addEventListener("input", notePw); notePw();
   const bar = el("div", {class: "bar"}, el("i"));
   const save = el("button", {class: "btn primary sm", type: "button"}, "Enregistrer");
   const del = el("button", {class: "btn danger sm", type: "button"}, "Supprimer");
@@ -239,6 +267,7 @@ function item(s) {
     el("div", {class: "row"},
       el("div", {class: "name"}, el("a", {href: s.url, target: "_blank", rel: "noopener"}, s.name),
         el("div", {class: "muted small"}, `${s.url} · ${size(s.size)} · ${when(s.updated)}`)),
+      s.password ? el("span", {class: "badge lock", title: "Protégée par un mot de passe"}, "Mot de passe") : null,
       el("span", {class: "badge " + s.visibility}, s.visibility === "public" ? "Public" : "Privé"),
       el("button", {class: "btn sm", type: "button", onclick: () => copy(location.origin + s.url)}, "Copier le lien"),
       el("button", {class: "btn sm", type: "button", onclick: () => {
@@ -250,6 +279,12 @@ function item(s) {
       el("div", {class: "line"}, el("div", {class: "prefix"}, prefix, nameInput), seg),
       el("div", {class: "line"}, el("button", {class: "btn sm", type: "button", onclick: () => fileInput.click()},
         "Remplacer le fichier…"), fileLabel, fileInput),
+      el("div", {class: "line"}, pwInput,
+        el("button", {class: "btn sm", type: "button", onclick: () => { pwInput.value = generate(); notePw(); }},
+          "Générer"),
+        el("button", {class: "btn sm", type: "button", onclick: () => pwInput.value.trim()
+          ? copy(pwInput.value.trim()) : toast("Pas de mot de passe à copier.", true)}, "Copier")),
+      pwNote,
       bar,
       el("div", {class: "line", style: "justify-content:space-between"}, del, save)))));
 
@@ -263,8 +298,9 @@ function item(s) {
         bar.classList.add("show");
         await send(`/api/sites/${encodeURIComponent(s.name)}/content`, f, p => bar.firstChild.style.width = p * 100 + "%");
       }
-      if (newName !== s.name || v !== s.visibility) {
-        await api("PATCH", `/api/sites/${encodeURIComponent(s.name)}`, {name: newName, visibility: v});
+      const pw = pwInput.value.trim();
+      if (newName !== s.name || v !== s.visibility || pw !== s.password) {
+        await api("PATCH", `/api/sites/${encodeURIComponent(s.name)}`, {name: newName, visibility: v, password: pw});
       }
       openName = null; toast("Enregistré"); await load();
     } catch (e) { toast(e.message, true); save.disabled = del.disabled = false; bar.classList.remove("show"); }
@@ -290,7 +326,7 @@ function pick(file) {
   $("drop").style.display = "none"; $("form").classList.add("show"); $("name").focus(); $("name").select();
 }
 function reset() {
-  picked = null; $("file").value = ""; $("name").value = ""; $("bar").classList.remove("show");
+  picked = null; $("file").value = ""; $("name").value = ""; $("pw").value = ""; $("bar").classList.remove("show");
   $("bar").firstChild.style.width = "0"; $("publish").disabled = false;
   $("form").classList.remove("show"); $("drop").style.display = "";
 }
@@ -304,6 +340,7 @@ $("vis").querySelectorAll("button").forEach(b => b.addEventListener("click", () 
   $("vis").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
 }));
 $("cancel").addEventListener("click", reset);
+$("gen").addEventListener("click", () => { $("pw").value = generate(); });
 $("name").addEventListener("keydown", e => e.key === "Enter" && $("publish").click());
 $("publish").addEventListener("click", async () => {
   const name = $("name").value.trim().toLowerCase();
@@ -312,6 +349,7 @@ $("publish").addEventListener("click", async () => {
   if (existing && !confirm(`« ${name} » existe déjà. Remplacer son contenu ?`)) return;
   const f = new FormData();
   f.append("file", picked); f.append("name", name); f.append("visibility", vis);
+  f.append("password", $("pw").value.trim());
   if (existing) f.append("replace", "1");
   $("publish").disabled = true; $("bar").classList.add("show");
   try {
